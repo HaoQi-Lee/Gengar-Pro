@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -241,4 +242,50 @@ func TestTerminalOpenCloseLogged(t *testing.T) {
 		t.Fatalf("close = %d %v", w.Code, m)
 	}
 	waitLog(t, logs, `msg="terminal close" user=alice session=`+sessID)
+}
+
+// TestAccessLog：/api/* 每请求一行（method/path/user/remote/status/dur）；
+// 未登录 user=-；/api/health 与非 /api 路径不记。
+func TestAccessLog(t *testing.T) {
+	s, logs := newLoggedServer(t, map[string]string{"alice": "pw1"})
+	ck := login(t, s, "alice", "pw1")
+
+	// 未登录 /api/me → 401，user=-
+	req := httptest.NewRequest("GET", "/api/me", nil)
+	req.RemoteAddr = "10.0.0.8:1234"
+	s.ServeHTTP(httptest.NewRecorder(), req)
+	out := waitLog(t, logs, `msg="http request" method=GET path=/api/me user=- remote=10.0.0.8 status=401`)
+	if !strings.Contains(out, "dur=") {
+		t.Fatalf("缺 dur：%s", out)
+	}
+
+	// 登录 → 200，user=alice
+	req = httptest.NewRequest("GET", "/api/me", nil)
+	req.Header.Set("Cookie", ck)
+	s.ServeHTTP(httptest.NewRecorder(), req)
+	waitLog(t, logs, `msg="http request" method=GET path=/api/me user=alice`)
+
+	// health 与非 /api 路径不记
+	before := logs()
+	s.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/api/health", nil))
+	s.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/index.html", nil))
+	if after := logs(); after != before {
+		t.Fatalf("health / 非 api 路径不应记：\n%s", after[len(before):])
+	}
+}
+
+// TestAccessLogWSHijack：WS 升级经包装器透传 Hijack 仍成功，断开后记 status=101。
+func TestAccessLogWSHijack(t *testing.T) {
+	s, logs := newLoggedServer(t, map[string]string{"alice": "pw1"})
+	hostAddr := startHTTP(t, s)
+	ck := login(t, s, "alice", "pw1")
+	c, _, hello := wsChatOpen(t, hostAddr, ck, 0, "")
+	if hello.Session == "" {
+		t.Fatal("WS 升级后应收到 hello")
+	}
+	c.Close()
+	waitLog(t, logs, `msg="http request" method=GET path=/api/ws/chat user=alice`)
+	if !strings.Contains(logs(), "status=101") {
+		t.Fatalf("被 Hijack 的连接应记 status=101：\n%s", logs())
+	}
 }

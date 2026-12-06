@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -165,7 +166,27 @@ func (s *Server) rebuildAllAgents() {
 }
 
 // ServeHTTP 让 Server 直接作为 http.Handler。
-func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.mux.ServeHTTP(w, r) }
+// ServeHTTP：/api/* 请求在 handler 返回后落一行访问日志（设计 2026-12-06）。
+// 跳过 /api/health（探活）与非 /api 路径（静态资源）。状态码经 statusWriter 捕获，
+// 其透传 Hijacker/Flusher——对话/终端 WS 升级不受影响；WS 连接在断开（handler
+// 返回）时记一行，status=101、dur 为连接时长。user 在返回后解析（cookie 仍在 r 上；
+// 未登录 -）。主机/设置/用户管理等不另打点，靠此行覆盖；请求体不记。
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if !strings.HasPrefix(r.URL.Path, "/api/") || r.URL.Path == "/api/health" {
+		s.mux.ServeHTTP(w, r)
+		return
+	}
+	start := time.Now()
+	sw := &statusWriter{ResponseWriter: w}
+	s.mux.ServeHTTP(sw, r)
+	user := "-"
+	if name, ok := s.currentUser(r); ok {
+		user = name
+	}
+	s.log.Info("http request",
+		"method", r.Method, "path", r.URL.Path, "user", user, "remote", clientIP(r),
+		"status", sw.status, "dur", time.Since(start).Round(time.Millisecond))
+}
 
 // handleHealth 健康检查（评审 ③-3）：无鉴权轻量探活，暴露审计写失败
 // 计数（>0 = 磁盘/权限问题，运维告警信号）。终端管理器与时间戳一并给出。
