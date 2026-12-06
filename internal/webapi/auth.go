@@ -108,17 +108,20 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		s.loginLim.fail(req.Username)
 		// 未认证 → User 置空；尝试的用户名放 Output（审计侧可追溯爆破目标）。
 		s.auditOp("", "login_fail", fmt.Sprintf("user=%s ip=%s", req.Username, clientIP(r)), nil)
+		s.log.Warn("login", "user", req.Username, "ok", false, "remote", clientIP(r))
 		writeErr(w, http.StatusUnauthorized, "用户名或密码错误")
 		return
 	}
 	if bcrypt.CompareHashAndPassword([]byte(u.PwHash), []byte(req.Password)) != nil {
 		s.loginLim.fail(req.Username)
 		s.auditOp("", "login_fail", fmt.Sprintf("user=%s ip=%s", req.Username, clientIP(r)), nil)
+		s.log.Warn("login", "user", req.Username, "ok", false, "remote", clientIP(r))
 		writeErr(w, http.StatusUnauthorized, "用户名或密码错误")
 		return
 	}
 	s.loginLim.success(req.Username)
 	s.auditOp(u.Username, "login_ok", fmt.Sprintf("user=%s ip=%s", u.Username, clientIP(r)), nil)
+	s.log.Info("login", "user", u.Username, "ok", true, "remote", clientIP(r))
 	tok := make([]byte, 32)
 	if _, err := rand.Read(tok); err != nil {
 		writeErr(w, http.StatusInternalServerError, "生成会话失败")
@@ -143,6 +146,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	// 删 token 前取用户名记 logout；未登录登出（无有效 token）不记。
 	if name, ok := s.currentUser(r); ok {
 		s.auditOp(name, "logout", "user="+name, nil)
+		s.log.Info("logout", "user", name)
 	}
 	if c, err := r.Cookie(cookieName); err == nil {
 		s.tokenMu.Lock()

@@ -507,8 +507,10 @@ func (s *Server) handleSetScope(w http.ResponseWriter, r *http.Request, username
 		}
 	}
 	cs.sess.SetPinned(ids)
+	names := s.scopeNames(cs)
+	s.log.Info("scope set", "user", username, "session", cs.id, "hosts", names)
 	msg := "🎯 已清空对话目标（省略主机的指令会被询问目标）"
-	if names := s.scopeNames(cs); names != "" {
+	if names != "" {
 		msg = "🎯 本次对话目标已设定：" + strings.ReplaceAll(names, "、", " · ") + "（下一条消息起生效）"
 	}
 	cs.sink.Info(msg)

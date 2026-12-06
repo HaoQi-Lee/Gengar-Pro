@@ -105,6 +105,9 @@ func (s *Server) handleSubmitChat(w http.ResponseWriter, r *http.Request, userna
 		// 条目跨条目关联）。
 		s.auditOpS(username, st.id, "chat_input", "session="+st.id,
 			map[string]string{"text": truncAuditText(req.Text)})
+		// stdout 运行日志：原始输入（不含下方追加的目标前缀），超长按 rune 截断
+		s.log.Info("chat input",
+			"user", username, "session", st.id, "scope", s.scopeNames(st), "text", truncRunes(line, 2000))
 		st.agentMu.Lock()
 		ag := st.agent
 		st.agentMu.Unlock()
@@ -161,6 +164,7 @@ func (s *Server) handleCancelChat(w http.ResponseWriter, r *http.Request, userna
 		// 自动取消由 ws_auto_cancel 承载，见设计 §3.5）。auditOpS 回填
 		// Session，与会话内 agent 条目跨条目关联。
 		s.auditOpS(username, st.id, "task_cancel", "session="+st.id, nil)
+		s.log.Info("task cancel", "user", username, "session", st.id)
 	}
 	// 返回值（取消数）不消费：用户主动取消已由上面的 task_cancel 承载，
 	// ws_auto_cancel 只记断连自动取消（onIdle 路径，设计 §3.5 不串扰）。
@@ -187,6 +191,7 @@ func (s *Server) handleResolveConfirm(w http.ResponseWriter, r *http.Request, us
 		// confirm_resolve 决议审计：仅 REST 认领成功（真用户动作）时记——
 		// 重复决议（ok=false）不算；断连自动取消由 ws_auto_cancel 承载，
 		// agent 层 "user rejected" 保持通用（拒绝来源区分在 webapi，§3.5）。
+		s.log.Info("confirm", "user", username, "session", st.id, "id", r.PathValue("id"), "approved", req.Approved)
 		decision := "deny"
 		if req.Approved {
 			decision = "approve"
@@ -213,6 +218,8 @@ func (s *Server) handleResolveAsk(w http.ResponseWriter, r *http.Request, userna
 	}
 	ok := st.sink.ResolveAsk(r.PathValue("id"), req.Answer)
 	if ok {
+		s.log.Info("ask answer",
+			"user", username, "session", st.id, "id", r.PathValue("id"), "answer", truncRunes(req.Answer, 2000))
 		// ask_resolve 决议审计：answer 256 rune 截断入 Output（自由文本
 		// 防灌爆，答案通常短、超限即异常信号）；决议原文全文送达 sink，
 		// 截断只发生在审计侧。
