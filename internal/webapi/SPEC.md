@@ -12,26 +12,27 @@ package: internal/webapi
 
 ## 文件
 
-- `server.go` — `Server` 组装：路由表、设置保存后全量重建 Agent（含 hub reset 广播）、`StartBackground`（reaper：token 过期清扫/闲置 chatSession 回收/闲置 PTY 关闭）、`GET /api/health`、`SetTermManager`/`CloseTerminals`/`OnTermEvent`、命令注册表（Skill）
-- `auth.go` — 登录/登出/me：bcrypt 校验 + 32 字节随机 cookie 令牌（tokenEntry 含签发时间，TTL 7 天惰性过期 + 每小时清扫；cookie MaxAge 对齐）；dummy-hash 均衡两条失败路径耗时；登录失败指数限速（同一用户名冷却翻倍至 30s，成功清零）+ bcrypt 并发闸；login/me 响应带 role
+- `server.go` — `Server` 组装：路由表、设置保存后全量重建 Agent（含 hub reset 广播；经 `BuildAgent` 的 extra 传 `agent.WithLogger(observability.NewSlogBridge(log.With(user, session)))`——Agent 事件落 stdout 运行日志）、`StartBackground`（reaper：token 过期清扫/闲置 chatSession 回收/闲置 PTY 关闭）、`GET /api/health`、`SetTermManager`/`CloseTerminals`/`OnTermEvent`、命令注册表（Skill）、`ServeHTTP` 内的 `/api/*` 访问日志
+- `auth.go` — 登录/登出/me：bcrypt 校验 + 32 字节随机 cookie 令牌（tokenEntry 含签发时间，TTL 7 天惰性过期 + 每小时清扫；cookie MaxAge 对齐）；dummy-hash 均衡两条失败路径耗时；登录失败指数限速（同一用户名冷却翻倍至 30s，成功清零）+ bcrypt 并发闸；login/me 响应带 role；`login`（成功 INFO / 失败 WARN，不记密码）与 `logout` 打点
 - `hosts.go` — 主机管理 REST（全部按用户视角隔离——设计 `.psy/2026-10-30/2026-10-30-user-isolation-design.md`）：列表（`ListFor` 视角；admin 全见）/保存（新建归属操作者、编辑保留原归属；编辑/防复活经 `findHostFor` 属主过滤，他人主机等价不存在）/删除/连通测试/草稿测试/终端开启（属主校验前置）/对话目标 scope（`PUT /api/chat/scope`，过滤「视角内」主机+会话流回显+`scopeNames` 按会话创建者视角）；编辑保留原引用与 KeyPath、防复活复查、私钥上传落盘 `keys/<hostID>.key` + 解析验证、KeyPath 白名单——客户端声明的 keyPath 只接受 keysDir 内路径否则 400「私钥请上传」；删除顺带清秘密、key 文件与在线终端；表级 UNIQUE 重名转 400 文案；`badReqError` 业务错误→400 分流
 - `settings.go` — 全局设置 REST（团队共享一份）：掩码回显、`sk-****` 前缀视为未修改，保存后锁外重建全部在线用户的 Agent
 - `state.go` — 会话模型：`chatSession`（自持 appcore.Session=对话目标 + hub/sink/Agent/单任务锁，每对话 tab 一个；owner 属主 + viewAdmin 视角快照——`NewSessionFor` 按用户视角建 Session，Agent 目标解析/目录只含自己主机；请求路径一律经 `chatForUser` 属主过滤，未知与他人会话统一 nil/400 防存在性探测；WS hello 绑定 id 并通告 scope，stale 复活，attach 前置属主校验 403）+ `chatFor`/`chatForUser`/`chatOpen`
-- `chat.go` — 对话端点（全部带 `session` 路由到对应 chatSession，未知 400）：提交（任务 goroutine，Background ctx 长于 HTTP 请求）/取消（ctx cancel + 放行待决议）/确认与提问决议回填 + 对话 WS（session 参数空/未知即复活新会话；hello 带 session→重放→实时推送，读循环 90s 空闲掐断）
+- `chat.go` — 对话端点（全部带 `session` 路由到对应 chatSession，未知 400）：提交（任务 goroutine，Background ctx 长于 HTTP 请求）/取消（ctx cancel + 放行待决议）/确认与提问决议回填 + 对话 WS（session 参数空/未知即复活新会话；hello 带 session→重放→实时推送，读循环 90s 空闲掐断）；`chat input`（原始文本 2000 rune 截断，不含目标前缀）/`task cancel`/`confirm`/`ask answer` 打点紧邻审计调用
 - `hub.go` — 每会话事件枢纽：有界 FIFO 缓冲（2000 帧，序号单调）+ 活跃订阅者 fan-out（锁内非阻塞投递保证按序号有序）；`onIdle` 订阅数 1→0 回调；`reset()`（清缓冲 + 发 reset 帧，设置变更重建 Agent 后调用）；`hasSubs()`（reaper 判定基准）
 - `sink.go` — `userSink`（`ui.Sink` 的 web 实现）：事件推 hub；ConfirmBatch/AskUser 阻塞等 REST 决议（锁内原子认领，只决议一次）；断连按拒绝/取消放行
-- `termws.go` — 终端端点：REST 开（按主机 GetOrCreate，属主校验前置——`findHostFor` 视角过滤，他人主机 404）/关 + WS 双向流（attach 先补发回放缓冲——open 与 attach 之间的输出不丢；上行 write 帧 data 按 base64 解码为原始字节——二进制安全，ZMODEM 协议帧原样进 PTY，非法 base64 丢弃不掐连接）；`termHub` 按 sessionID fan-out（多端附加同一 PTY）+ lastSeen 记录（reaper 据此回收无订阅 1 小时的 PTY）；`termConn` 接口（含 Replay，测试注入假实现，`Write(id string, data []byte)`）
+- `termws.go` — 终端端点：REST 开（按主机 GetOrCreate，属主校验前置——`findHostFor` 视角过滤，他人主机 404）/关 + WS 双向流（attach 先补发回放缓冲——open 与 attach 之间的输出不丢；上行 write 帧 data 按 base64 解码为原始字节——二进制安全，ZMODEM 协议帧原样进 PTY，非法 base64 丢弃不掐连接）；`termHub` 按 sessionID fan-out（多端附加同一 PTY）+ lastSeen 记录（reaper 据此回收无订阅 1 小时的 PTY）；`termConn` 接口（含 Replay，测试注入假实现，`Write(id string, data []byte)`）；`terminal open`/`terminal close` 打点紧邻 `logTerm` 审计（不记按键）
 - `xshell.go` — XShell 上传导入：base64 文件列表 → `xshell.ParseFiles` 解析预览（判重 + 重名后缀，判重集合按导入者视角）→ 勾选提交（复用 saveHost 语义，归属导入者；首错中止）
 - `users.go` — 用户管理端点（仅 admin，`admined` 包裹 authed 再验角色）：列表/创建（固定普通角色）/重置密码/删除；删除先把名下主机移交 admin（`ReassignHosts`，失败中止可重试）；重置与删除即时吊销目标用户 token；删除顺带摘除其 appcore.Session 与全部对话会话（取消在跑任务）；操作记审计。`viewerOf` 视角辅助（username + isAdmin，各主机端点共用）
 - `auditop.go` — webapi 合成审计事件统一注入：`auditOpS(user, session, tool, output, input)`（`auditOp` 为其空 session 委托）+ `clientIP`（RemoteAddr 去端口）+ `truncRunes`/`truncAuditText`（rune 安全截断，8K 带 `[+N chars]` 标注）
 - `json.go` — `writeJSON`/`writeErr`/`readJSON`（1MB 请求上限）
+- `accesslog.go` — `statusWriter`：访问日志的状态码包装器（首次 WriteHeader/Write 记状态；透传 `Hijacker`/`Flusher`——WS 升级依赖，被 Hijack 时置 101；`Unwrap` 供 `http.ResponseController` 解包）
 - `static.go` — `StaticHandler`：fs.FS 构建带 SPA fallback 的静态托管（未命中/目录落 index.html，防目录列表泄露）；hashed assets 设 `Cache-Control: immutable`（一年），HTML `no-cache`
-- `auth_test.go` / `hosts_test.go`（含设置端点）/ `users_test.go` / `chat_test.go` / `hub_test.go` / `termws_test.go` / `xshell_test.go` / `static_test.go` / `isolation_test.go`（主机按用户隔离端到端：列表/写操作/终端/导入判重/删除移交/scope） — 各端点单测（httptest + 假 termConn/fake core，无需真实 SSH；termws 含 write 帧 base64 二进制透传与坏帧丢弃用例）
+- `auth_test.go` / `hosts_test.go`（含设置端点）/ `users_test.go` / `chat_test.go` / `hub_test.go` / `termws_test.go` / `xshell_test.go` / `static_test.go` / `isolation_test.go`（主机按用户隔离端到端：列表/写操作/终端/导入判重/删除移交/scope）/ `logpath_test.go`（stdout 运行日志：注入、各打点、访问日志与 WS Hijack 透传；helper `newLoggedServer`/`waitLog`，`newTestServerAt` 经 `newServerWithLog` 走丢弃 logger） — 各端点单测（httptest + 假 termConn/fake core，无需真实 SSH；termws 含 write 帧 base64 二进制透传与坏帧丢弃用例）
 
 ## API
 
-- `New(core *appcore.Core, auditLog *audit.Logger, static http.Handler) *Server` — 组装路由；static 为 nil 时不挂前端（单测场景）；consensus 加载失败降级 nil 继续服务（区别于 headless 直接退出：Web 是长驻多用户进程）
-- `(s *Server) ServeHTTP(w, r)` — 直接作为 http.Handler
+- `New(core *appcore.Core, auditLog *audit.Logger, static http.Handler, log *slog.Logger) *Server` — 组装路由；static 为 nil 时不挂前端（单测场景）；log 为 stdout 运行日志器，nil 回落 `slog.Default()`；consensus 加载失败降级 nil 继续服务（区别于 headless 直接退出：Web 是长驻多用户进程）
+- `(s *Server) ServeHTTP(w, r)` — 直接作为 http.Handler；`/api/*`（跳过 `/api/health`）请求在 handler 返回后记一行 `http request` 访问日志（method/path/user/remote/status/dur），WS 连接于断开时落行（status=101，dur=连接时长）
 - `(s *Server) SetTermManager(m termConn)` — 注入终端管理器（入口创建 `term.NewManager(secrets, s.OnTermEvent)` 后调用；nil 表示未启用，终端端点报 503）
 - `(s *Server) SetKeysDir(dir string)` — 注入私钥上传目录（入口设 `<data>/keys`；未设时上传私钥报错）
 - `(s *Server) CloseTerminals()` — 进程退出前关闭全部 PTY
@@ -88,11 +89,11 @@ package: internal/webapi
 
 ## 依赖
 
-**内部包：** `agent`（AuditLogger）、`appcore`（Core/Session/LoadConfig）、`audit`、`command`、`config`、`consensus`、`host`、`skill`、`term`（Event；termConn 接口不直接依赖 *term.Manager）、`ui`
+**内部包：** `agent`（AuditLogger、WithLogger）、`appcore`（Core/Session/LoadConfig）、`audit`、`command`、`config`、`consensus`、`host`、`observability`（NewSlogBridge）、`skill`、`term`（Event；termConn 接口不直接依赖 *term.Manager）、`ui`
 
 **第三方库：** `github.com/gorilla/websocket`、`golang.org/x/crypto/bcrypt`
 
-**标准库：** `context`、`crypto/rand`、`encoding/base64`、`encoding/hex`、`encoding/json`、`errors`、`fmt`、`io/fs`、`net/http`、`net/url`、`os`、`strconv`、`strings`、`sync`、`time`
+**标准库：** `bufio`、`context`、`crypto/rand`、`encoding/base64`、`encoding/hex`、`encoding/json`、`errors`、`fmt`、`io/fs`、`log/slog`、`net`、`net/http`、`net/url`、`os`、`strconv`、`strings`、`sync`、`time`
 
 ## 设计重点
 
@@ -129,3 +130,13 @@ package: internal/webapi
 webapi 关键操作经 `auditOp`/`auditOpS`（auditop.go）落同一审计 JSONL，Tool 字段即事件名：`login_ok`/`login_fail`（含尝试名与来源 IP；限速 429 不记——未产生认证判定）/`logout`、`host_save`（input 仅元数据 + `key_uploaded` 布尔）/`host_delete`/`host_test`、`xshell_import_preview`/`xshell_import_commit`（部分失败记 `imported=<k>/failed_at=<名>` + 已入库名单）、`chat_input`（原文 8K rune 截断，任务 goroutine 内落——审计 fsync 成本移出 HTTP 响应路径）、`task_cancel`、`confirm_resolve`（仅 REST 决议成功；`decision=approve|deny`）、`ask_resolve`、`ws_auto_cancel`（仅 hub onIdle 路径且取消数 >0——与用户主动取消/task_cancel、确认拒绝/user rejected 可区分）、`user_create`/`user_pw_reset`/`user_delete`、`settings_save`（仅变更字段名清单）、`term_open`/`term_close`。
 
 约定：会话内事件带结构化 `Session`（=会话 id，与 agent 条目的 `<时间戳>-chat-<id>` 后缀关联；headless 为裸时间戳）；`Output` 为单行 grep 友好的键值串，结构化载荷进 `Input`；**凭据红线**——私钥内容/密码/API Key 值绝不入条目（反向断言 `assertAuditNoSecrets` 钉死）。`userSink.CancelPendings` 返回取消数供 onIdle 包装决定是否记 `ws_auto_cancel`（用户取消/删用户路径显式丢弃返回值，不产生该事件）。
+
+### stdout 运行日志（2026-12-06 起）
+
+`Server.log`（`*slog.Logger`，入口建在 stdout 上并 `slog.SetDefault`；格式由入口 `-log-format text|json` 决定）承接三类事件，与审计互补——审计是事后合规的 JSONL 文件，运行日志是 stdout 上的实时人读流：
+
+- **访问日志**：`ServeHTTP` 对 `/api/*`（跳过 `/api/health`）包一层 `statusWriter`，handler 返回后记 `http request`（method/path/user/remote/status/dur）。主机/设置/用户管理等不另打点，靠它覆盖；**请求体不记**。包装器必须透传 `Hijacker`/`Flusher`——对话/终端 WS 升级依赖 Hijack，gorilla 经 Hijack 直写 101 不经 WriteHeader，故 `Hijack()` 被调用时置 101；既有全部 WS 用例经 `startHTTP → httptest.NewServer(s) → ServeHTTP` 穿过包装器，即透传证据。user 在返回后经 `currentUser(r)` 解析（cookie 仍在请求上，未登录 `-`）。
+- **用户输入**（紧邻既有审计调用，与审计同条件）：`chat input`（原始输入 `truncRunes(line, 2000)`，不含服务端追加的目标前缀；空白文本不记）/`scope set`/`confirm`（id + approved；决议请求不含 reqs 故不记条数）/`ask answer`（2000 截断）/`task cancel`（仅活动任务）/`login`（成功 INFO、失败 WARN；**绝不记密码**）/`logout`/`terminal open`/`terminal close`（不记按键——终端里可能输密码）。
+- **AI 形成的命令**：`rebuildAgent` 经 `BuildAgent` 的 `extra` 传 `agent.WithLogger(observability.NewSlogBridge(s.log.With("user", cs.owner, "session", cs.id)))`——桥接器把 `tool_call` 等事件转 slog 记录（映射表见 observability SPEC），`tool call` 行在安全确认**之前**出现；`agent.go`/`appcore` 零改动。
+
+**只记命令不记结果**：成功的 `tool_result`（命令输出）与 AI 回复文本不落 stdout，仅分发失败记 `tool error`（无正文）——stdout 上看不出命令成败，是有意的取舍（审计文件有完整输出）。TextHandler 只在值含空格/引号/`=` 时加引号（中文不加），`msg` 亦然（`msg="chat input"`、`msg=confirm`），测试断言按此写。
