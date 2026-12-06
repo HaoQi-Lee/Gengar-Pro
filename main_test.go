@@ -1,7 +1,10 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"golang.org/x/crypto/bcrypt"
@@ -53,5 +56,36 @@ func TestEnsureAdminUpgradesLegacyRole(t *testing.T) {
 	}
 	if bcrypt.CompareHashAndPassword([]byte(u.PwHash), []byte("changed")) != nil {
 		t.Fatal("密码应保持原值（ensureAdmin 只补角色不动密码）")
+	}
+}
+
+// TestNewLogger：text 含 level=INFO；json 每行可解析且字段正确；非法格式返回 error。
+func TestNewLogger(t *testing.T) {
+	var buf bytes.Buffer
+	l, err := newLogger(&buf, "text")
+	if err != nil {
+		t.Fatalf("text: %v", err)
+	}
+	l.Info("hello", "k", "v")
+	if out := buf.String(); !strings.Contains(out, "level=INFO msg=hello k=v") {
+		t.Fatalf("text 输出 = %q", out)
+	}
+
+	buf.Reset()
+	l, err = newLogger(&buf, "json")
+	if err != nil {
+		t.Fatalf("json: %v", err)
+	}
+	l.Info("hello", "k", "v")
+	var m map[string]any
+	if err := json.Unmarshal(buf.Bytes(), &m); err != nil {
+		t.Fatalf("json 行不可解析: %v (%q)", err, buf.String())
+	}
+	if m["level"] != "INFO" || m["msg"] != "hello" || m["k"] != "v" {
+		t.Fatalf("json 字段 = %v", m)
+	}
+
+	if _, err := newLogger(&buf, "yaml"); err == nil {
+		t.Fatal("非法格式应返回 error")
 	}
 }

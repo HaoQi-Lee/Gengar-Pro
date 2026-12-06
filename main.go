@@ -9,8 +9,10 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -40,7 +42,17 @@ func main() {
 	flag.StringVar(&listen, "listen", ":8080", "监听地址")
 	flag.StringVar(&addUser, "add-user", "", "创建登录用户后退出（密码读 GENGAR_NEW_PASSWORD，否则交互输入两遍）")
 	flag.StringVar(&keyFile, "master-key-file", "", "主密钥文件（默认 <data>/secret.key，首次自动生成 0600；设 GENGAR_MASTER_KEY hex 时优先）")
+	var logFormat string
+	flag.StringVar(&logFormat, "log-format", "text", "运行日志格式：text（人读文本行，默认）或 json（每行一个 JSON 对象）；均写标准输出")
 	flag.Parse()
+
+	logger, err := newLogger(os.Stdout, logFormat)
+	if err != nil {
+		log.Fatalf("%v", err)
+	}
+	// SetDefault 同时把 log 包（下方既有 Printf/Fatalf）桥接到同一 handler：
+	// 生命周期日志随之从 stderr 迁到 stdout、格式统一，无需逐行改写。
+	slog.SetDefault(logger)
 
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
 		log.Fatalf("创建数据目录 %s: %v", dataDir, err)
@@ -188,4 +200,16 @@ func ensureAdmin(store *host.Store) error {
 		log.Printf("警告: admin 仍在使用默认密码，请尽快修改")
 	}
 	return nil
+}
+
+// newLogger 按格式构造写 w 的运行日志器。非法格式返回 error（main 以 Fatalf
+// 退出），helper 自身不 Fatal 以便单测。
+func newLogger(w io.Writer, format string) (*slog.Logger, error) {
+	switch format {
+	case "text":
+		return slog.New(slog.NewTextHandler(w, nil)), nil
+	case "json":
+		return slog.New(slog.NewJSONHandler(w, nil)), nil
+	}
+	return nil, fmt.Errorf("-log-format 需为 text 或 json（当前 %q）", format)
 }
