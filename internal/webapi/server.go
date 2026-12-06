@@ -4,6 +4,7 @@
 package webapi
 
 import (
+	"log/slog"
 	"net/http"
 	"os"
 	"sync"
@@ -15,6 +16,7 @@ import (
 	"gengar-pro/internal/command"
 	"gengar-pro/internal/config"
 	"gengar-pro/internal/consensus"
+	"gengar-pro/internal/observability"
 	"gengar-pro/internal/skill"
 	"gengar-pro/internal/term"
 )
@@ -23,6 +25,7 @@ import (
 type Server struct {
 	core   *appcore.Core
 	audit  *audit.Logger // 可为 nil（审计文件打开失败时降级）
+	log    *slog.Logger  // stdout 运行日志（New 注入；nil → slog.Default()）
 	csns   *consensus.Consensus
 	cfgMu  sync.Mutex
 	cfg    *config.Config
@@ -51,12 +54,17 @@ type Server struct {
 	mux *http.ServeMux
 }
 
-// New 组装路由。static 为 nil 时不挂前端（单测场景）。
-func New(core *appcore.Core, auditLog *audit.Logger, static http.Handler) *Server {
+// New 组装路由。static 为 nil 时不挂前端（单测场景）。log 为 stdout 运行日志，
+// nil 回落 slog.Default()。
+func New(core *appcore.Core, auditLog *audit.Logger, static http.Handler, log *slog.Logger) *Server {
+	if log == nil {
+		log = slog.Default()
+	}
 	cfg := appcore.LoadConfig(core.Store(), core.Secrets())
 	s := &Server{
 		core:      core,
 		audit:     auditLog,
+		log:       log,
 		cfg:       cfg,
 		status:    map[string]string{},
 		tokens:    map[string]tokenEntry{},
@@ -129,8 +137,10 @@ func (s *Server) rebuildAgent(cs *chatSession) {
 	}
 	cs.agentMu.Lock()
 	defer cs.agentMu.Unlock()
-	// 经会话自有的 Session 组装：目标范围（原钉住集）与目录按会话隔离
-	ag, err := cs.sess.BuildAgent(&cfgSnap, cs.sink, s.csns, al, cs.agentSID)
+	// 经会话自有的 Session 组装：目标范围（原钉住集）与目录按会话隔离。
+	// stdout 运行日志：Agent 事件经桥接器转 slog 记录，预绑定用户与会话。
+	obs := observability.NewSlogBridge(s.log.With("user", cs.owner, "session", cs.id))
+	ag, err := cs.sess.BuildAgent(&cfgSnap, cs.sink, s.csns, al, cs.agentSID, agent.WithLogger(obs))
 	if err != nil {
 		cs.agent = nil // 组装失败禁用对话，下次设置保存重试
 		return

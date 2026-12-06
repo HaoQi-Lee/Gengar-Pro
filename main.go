@@ -98,7 +98,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("内嵌前端: %v", err)
 	}
-	srv := webapi.New(core, auditLog, webapi.StaticHandler(sub))
+	srv := webapi.New(core, auditLog, webapi.StaticHandler(sub), logger)
 	srv.SetTermManager(term.NewManager(core.Secrets(), srv.OnTermEvent))
 	srv.SetKeysDir(filepath.Join(dataDir, "keys"))
 	stopBackground := srv.StartBackground() // token TTL 清扫 / 闲置会话与 PTY 回收
