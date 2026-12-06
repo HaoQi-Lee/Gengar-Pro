@@ -9,6 +9,8 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -25,15 +27,22 @@ import (
 )
 
 // newTestServerAt 同 newTestServer，但允许注入自定义 SecretStore
-// （模拟钥匙串故障，验证服务端错误映射 500 而非 400）。
+// （模拟钥匙串故障，验证服务端错误映射 500 而非 400）。日志丢弃——stdout
+// 日志用例经 newLoggedServer 注入缓冲 logger。
 func newTestServerAt(t *testing.T, users map[string]string, secrets host.SecretStore) *Server {
+	t.Helper()
+	return newServerWithLog(t, users, secrets, slog.New(slog.NewTextHandler(io.Discard, nil)))
+}
+
+// newServerWithLog 组装带指定 logger 的测试 Server（newTestServerAt 的通用体）。
+func newServerWithLog(t *testing.T, users map[string]string, secrets host.SecretStore, log *slog.Logger) *Server {
 	t.Helper()
 	c, err := appcore.OpenAt(t.TempDir(), secrets, 30*time.Second)
 	if err != nil {
 		t.Fatalf("OpenAt: %v", err)
 	}
 	t.Cleanup(func() { _ = c.Close() })
-	s := New(c, nil, nil)
+	s := New(c, nil, nil, log)
 	s.SetKeysDir(filepath.Join(t.TempDir(), "keys"))
 	for name, pw := range users {
 		h, _ := bcrypt.GenerateFromPassword([]byte(pw), bcrypt.MinCost)

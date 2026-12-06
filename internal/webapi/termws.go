@@ -151,6 +151,7 @@ func (s *Server) handleTermOpen(w http.ResponseWriter, r *http.Request, username
 		}
 	}
 	s.logTerm(username, "term_open", h.Name, sessID)
+	s.log.Info("terminal open", "user", username, "host", h.Name, "session", sessID)
 	writeJSON(w, http.StatusOK, map[string]string{"id": sessID})
 }
 
@@ -168,6 +169,7 @@ func (s *Server) handleTermClose(w http.ResponseWriter, r *http.Request, usernam
 	}
 	s.termMgr.Close(id)
 	s.logTerm(username, "term_close", "", id)
+	s.log.Info("terminal close", "user", username, "session", id)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

@@ -259,6 +259,16 @@ Agent 按系统提示词中的使用指南按需读写；文件不存在或损�
 
 每次工具调用（含用户拒绝、分发失败、ask_user 澄清）落一条审计记录：会话、**操作者用户名**、工具、原始输入、实际生效主机、是否批准、结果。Web 层关键操作同样入审计：登录成功/失败/登出（含来源 IP）、主机增删改与连通测试、XShell 导入、对话输入原文（8K 截断）、确认/提问决议（用户决议与断连自动取消可区分）、任务取消、用户管理、设置保存（仅记变更字段名）——**私钥/密码/API Key 值永不入审计**。JSONL 按天分片（`audit-YYYY-MM-DD.jsonl`，保留 30 天，权限 0600），每条立即 fsync——崩溃/断电后仍完整；写失败计数暴露到 `/api/health` 作告警信号。
 
+### 运行日志（标准输出）
+
+服务端经 `log/slog` 把运行期事件写到标准输出（systemd 下进 journal，`journalctl -u gengar -f` 即可跟踪；`--log-format json` 切为每行一个 JSON 对象，便于 jq / Loki / ELK 采集）。三类事件：
+
+- **访问日志**：每个 `/api/*` 请求一行 `http request`（method / path / user / remote / status / dur；`/api/health` 不记），主机管理、设置、用户管理等操作靠它覆盖——**请求体不记**。
+- **用户输入**：`chat input`（原始文本，2000 rune 截断）、`scope set`、`confirm`（批准/拒绝）、`ask answer`、`task cancel`、`login`（成功 INFO / 失败 WARN，不记密码）、`logout`、`terminal open` / `terminal close`。
+- **AI 形成的命令**：Agent 事件桥接到同一日志流并带 `user`/`session`——`tool call`（工具名 + 原始 input JSON，在安全确认**之前**出现）、`confirm`、`safety block`、`run end`；分发失败记 `tool error`，API/审计错误记 `api_error` / `audit_error`。
+
+不记：命令输出与 AI 回复文本、终端按键、任何请求体（除聊天文本与 ask 回答外）。
+
 ## 配置
 
 ### 命令行参数（gengar-server）
@@ -267,6 +277,7 @@ Agent 按系统提示词中的使用指南按需读写；文件不存在或损�
 |------|--------|------|
 | `--data` | `~/.gengar-pro/` | 数据目录（gengar.db/memory/audit/known_hosts/keys/secret.key） |
 | `--listen` | `:8080` | 监听地址 |
+| `--log-format` | `text` | 运行日志格式：`text`（人读文本行）或 `json`（每行一个 JSON 对象），均写标准输出 |
 | `--add-user <name>` | — | 创建登录用户后退出（密码读 `GENGAR_NEW_PASSWORD`，否则交互输入两遍） |
 | `--master-key-file` | `<data>/secret.key` | 主密钥文件路径（`GENGAR_MASTER_KEY` 设定时优先） |
 
@@ -358,7 +369,7 @@ gengar-pro/
 │   └── gengar-headless/main.go     # 无 Web 验证入口（stdin 驱动 Agent 循环，测试设施）
 ├── internal/
 │   ├── webapi/                     # Web 服务层（登录会话 + REST + WS，向下调 appcore）
-│   │   ├── server.go               # 路由装配 + 后台 reaper（token 清扫/闲置会话与 PTY 回收）+ /api/health
+│   │   ├── server.go               # 路由装配 + 后台 reaper（token 清扫/闲置会话与 PTY 回收）+ /api/health + /api/* 访问日志
 │   │   ├── auth.go                 # 登录/登出/me（bcrypt + cookie 令牌 TTL 7 天 + 指数限速）
 │   │   ├── users.go                # 用户管理 REST（仅 admin；重置/删除即时吊销令牌，删除移交主机）
 │   │   ├── hosts.go                # 主机管理 REST（按用户视角隔离；增删改/测试/私钥上传/目标 scope）
@@ -369,6 +380,7 @@ gengar-pro/
 │   │   ├── sink.go                 # ui.Sink 的 web 实现（确认/提问阻塞等 REST 决议；断连按拒绝放行）
 │   │   ├── termws.go               # 终端端点（REST 开/关 + WS 双向流，多端附加同一 PTY）
 │   │   ├── xshell.go               # XShell 上传导入（解析预览 → 勾选提交）
+│   │   ├── accesslog.go            # 访问日志状态码包装器（透传 Hijacker/Flusher，WS 升级后记 101）
 │   │   ├── json.go / static.go     # JSON 读写小工具 / 前端静态托管（SPA fallback + immutable 缓存）
 │   │   └── *_test.go               # 各端点单测 + isolation_test.go（用户隔离端到端）
 │   ├── agent/                      # ReAct 循环核心
@@ -424,7 +436,8 @@ gengar-pro/
 │   │   ├── consensus.go            # 环境共识加载与查询
 │   │   └── data/                   # Profile YAML（dev/prod，嵌入二进制）
 │   ├── observability/
-│   │   └── e2elog.go               # 结构化事件日志（JSONL；Noop/内存/文件三实现）
+│   │   ├── e2elog.go               # 结构化事件日志（JSONL；Noop/内存/文件三实现）
+│   │   └── slog.go                 # SlogBridge：Agent 事件 → log/slog（webapi 据此落 stdout 运行日志）
 │   ├── ui/
 │   │   ├── sink.go                 # Sink 接口（ConfirmBatch）/ ConfirmRequest（Hosts/HighRisk）/ 自动批准开关
 │   │   ├── truncate.go / spinner.go / writer.go   # 确认摘要截断 / 工具展示名 / 行缓冲适配器
