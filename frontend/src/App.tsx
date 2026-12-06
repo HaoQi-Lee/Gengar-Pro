@@ -28,6 +28,7 @@ import {
 import { subscribeChat } from "./api/events";
 import ScopePicker from "./components/ScopePicker";
 import Login from "./components/Login";
+import { reduceQueue } from "./inputRules";
 import { applyChatEvent, type ChatState } from "./timing";
 import type {
   ChatEvent,
@@ -132,6 +133,8 @@ export default function App() {
   // 按会话隔离的对话状态：sessionId → 消息流 / 忙态 / 轮起始 / 对话目标。
   const [chats, setChats] = useState<Record<string, ChatState>>({});
   const [busyMap, setBusyMap] = useState<Record<string, boolean>>({});
+  const [queueMap, setQueueMap] = useState<Record<string, string[]>>({}); // sessionId → 忙时 Enter 入队的待发送消息（FIFO）
+  const queueRef = useRef<Record<string, string[]>>({}); // 同一数据的 ref 镜像：onChat 是一次性注册的闭包，handler 侧只能读 ref
   const [scopes, setScopes] = useState<Record<string, string>>({}); // sessionId → 目标主机名（顿号连接，空=未设定）
   const turnStartRef = useRef<Record<string, number>>({});
   const [confirm, setConfirm] = useState<ConfirmData | null>(null);
@@ -184,6 +187,54 @@ export default function App() {
     void refreshHosts();
   }, [refreshHosts]);
 
+  // 排队队列的唯一写入口：从 ref 读当前值 → 归约 → 同引用则跳过；ref 与 state 同步写。
+  const updateQueue = useCallback((sid: string, fn: (q: string[]) => string[]) => {
+    const cur = queueRef.current[sid] ?? [];
+    const next = fn(cur);
+    if (next === cur) {
+      return;
+    }
+    queueRef.current[sid] = next;
+    setQueueMap((m) => ({ ...m, [sid]: next }));
+  }, []);
+
+  // 会话作废（stale 复活 / tab 关闭）：删键。ref 删除放在 updater 外——updater
+  // 须保持纯函数（StrictMode 双调）。
+  const dropQueue = useCallback((sid: string) => {
+    delete queueRef.current[sid];
+    setQueueMap((m) => {
+      const { [sid]: _d, ...rest } = m;
+      return rest;
+    });
+  }, []);
+
+  // 提交到指定会话（手动发送与排队 flush 共用）：乐观置忙——斜杠命令不触发
+  // thinking，等 done 解除。订阅 effect 的 onChat 闭包会调它，故不依赖 activeChat。
+  const submitTo = useCallback((sid: string, text: string) => {
+    const line = text.trim();
+    if (line === "") {
+      return;
+    }
+    if (sid === "") {
+      showToast("会话建立中，稍候再发送");
+      return;
+    }
+    turnStartRef.current[sid] = performance.now();
+    setChats((cs) => ({
+      ...cs,
+      [sid]: {
+        messages: [...(cs[sid] ?? emptyChat()).messages, { role: "user", blocks: [{ kind: "text", text: line }] }],
+        thinking: null,
+      },
+    }));
+    setBusyMap((b) => ({ ...b, [sid]: true }));
+    SubmitMessage(sid, line).catch((e) => {
+      // 降级启动（事件通道缺失）：promise reject 时事件解不了忙，手动复位
+      setBusyMap((b) => ({ ...b, [sid]: false }));
+      showToast(String(e));
+    });
+  }, [showToast]);
+
   // 登录态就绪：恢复 sessionStorage 的对话 tab（无则开一个）；登出清空。
   useEffect(() => {
     if (username === "") {
@@ -196,6 +247,8 @@ export default function App() {
       setActiveTab("");
       setChats({});
       setBusyMap({});
+      setQueueMap({});
+      queueRef.current = {};
       setScopes({});
       setConfirm(null);
       setAsk(null);
@@ -250,6 +303,8 @@ export default function App() {
       const clearSid = (sid: string) => {
         setChats((cs) => ({ ...cs, [sid]: emptyChat() }));
         setBusyMap((b) => ({ ...b, [sid]: false }));
+        // gap 全量重放会把历史每轮的 done 逐个触发——不清队列会按轮数误 flush
+        updateQueue(sid, (q) => reduceQueue(q, { type: "clear" }));
       };
       const off = subscribeChat(t.sessionId, {
         onHello: ({ session: newSid, scope, rebound }) => {
@@ -265,6 +320,7 @@ export default function App() {
               const { [old]: _d, ...rest } = b;
               return rest;
             });
+            dropQueue(old); // 旧会话作废，其排队一并作废
             setScopes((sc) => {
               const { [old]: _d2, ...rest } = sc;
               return { ...rest, [newSid]: scope };
@@ -284,10 +340,11 @@ export default function App() {
         onStatus: (st) => setWsStatus(st),
         onChat: (ev: ChatEvent) => {
           const sid = sidByUid.current.get(t.uid) ?? "";
+          const isDone = ev.type === "done";
           if (ev.type === "thinking" && ev.start) {
             setBusyMap((b) => ({ ...b, [sid]: true })); // start:false 被 omitempty 省略，真值判断
           }
-          if (ev.type === "done") {
+          if (isDone) {
             setBusyMap((b) => ({ ...b, [sid]: false }));
             void refreshHosts(); // 探测可能更新了 OS/状态
           }
@@ -295,6 +352,15 @@ export default function App() {
           const now = performance.now();
           const turnStartAt = turnStartRef.current[sid] ?? now;
           setChats((cs) => ({ ...cs, [sid]: applyChatEvent(cs[sid] ?? emptyChat(), ev, now, turnStartAt) }));
+          // 排队 flush 必须排在 done 归约之后（函数式 setState 按调用顺序应用）：
+          // 轮尾统计回扫到最近一条 user 消息，用户气泡若先入队会错位、done 扫到空轮。
+          if (isDone) {
+            const q = queueRef.current[sid];
+            if (q && q.length > 0) {
+              updateQueue(sid, (cur) => reduceQueue(cur, { type: "shift" }));
+              submitTo(sid, q[0]); // 正常完成与用户取消都触发：「停掉这个，跑下一个」
+            }
+          }
         },
         onConfirm: (p) => {
           const sid = sidByUid.current.get(t.uid) ?? "";
@@ -319,7 +385,7 @@ export default function App() {
         sidByUid.current.delete(uid);
       }
     }
-  }, [username, tabs, refreshHosts]);
+  }, [username, tabs, refreshHosts, submitTo, updateQueue, dropQueue]);
 
   // tab→会话映射持久化（sessionStorage 按浏览器 tab 隔离：双开即两会话）
   useEffect(() => {
@@ -375,32 +441,14 @@ export default function App() {
       const { [sid]: _d2, ...rest } = b;
       return rest;
     });
+    dropQueue(sid);
   };
 
+  // 手动发送入口：目标会话 = 当前激活的对话 tab（排队 flush 走 submitTo 直接指定 sid）
   const submit = (text: string) => {
-    const line = text.trim();
-    if (line === "" || !activeChat) {
-      return;
+    if (activeChat) {
+      submitTo(activeChat.sessionId, text);
     }
-    const sid = activeChat.sessionId;
-    if (sid === "") {
-      showToast("会话建立中，稍候再发送");
-      return;
-    }
-    turnStartRef.current[sid] = performance.now();
-    setChats((cs) => ({
-      ...cs,
-      [sid]: {
-        messages: [...(cs[sid] ?? emptyChat()).messages, { role: "user", blocks: [{ kind: "text", text: line }] }],
-        thinking: null,
-      },
-    }));
-    setBusyMap((b) => ({ ...b, [sid]: true })); // 乐观置忙：斜杠命令不触发 thinking，等 done 解除
-    SubmitMessage(sid, line).catch((e) => {
-      // 降级启动（事件通道缺失）：promise reject 时事件解不了忙，手动复位
-      setBusyMap((b) => ({ ...b, [sid]: false }));
-      showToast(String(e));
-    });
   };
 
   // 取消当前激活会话的任务：toast 反馈（请求已发出；是否停下以 done 帧为准）。
@@ -739,7 +787,11 @@ export default function App() {
                 disabled={picking}
                 active={activeTab === t.uid}
                 modalOpen={topOverlay !== null}
+                queue={queueMap[t.sessionId] ?? []}
                 onSubmit={submit}
+                onEnqueue={(line) => updateQueue(t.sessionId, (q) => reduceQueue(q, { type: "enqueue", text: line }))}
+                onDequeue={(i) => updateQueue(t.sessionId, (q) => reduceQueue(q, { type: "dequeue", index: i }))}
+                onClearQueue={() => updateQueue(t.sessionId, (q) => reduceQueue(q, { type: "clear" }))}
                 onCancel={cancel}
               />
               {picking && (
