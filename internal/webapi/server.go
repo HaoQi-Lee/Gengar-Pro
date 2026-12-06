@@ -185,7 +185,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	s.log.Info("http request",
 		"method", r.Method, "path", r.URL.Path, "user", user, "remote", clientIP(r),
-		"status", sw.status, "dur", time.Since(start).Round(time.Millisecond))
+		"status", sw.status, "dur", time.Since(start).Round(time.Microsecond))
 }
 
 // handleHealth 健康检查（评审 ③-3）：无鉴权轻量探活，暴露审计写失败
