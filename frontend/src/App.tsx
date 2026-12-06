@@ -403,11 +403,16 @@ export default function App() {
     });
   };
 
-  const cancel = () => {
-    if (activeChat && activeChat.sessionId !== "") {
-      CancelTask(activeChat.sessionId).catch(() => {});
+  // 取消当前激活会话的任务：toast 反馈（请求已发出；是否停下以 done 帧为准）。
+  // useCallback 稳定化：InputBar 的全局 Esc 监听以它为 dep，避免每帧重挂。
+  const activeSid = activeChat?.sessionId ?? "";
+  const cancel = useCallback(() => {
+    if (activeSid === "") {
+      return;
     }
-  };
+    CancelTask(activeSid).catch(() => {});
+    showToast("正在取消当前任务…");
+  }, [activeSid, showToast]);
 
   // 决议可靠性（评审 ②-4）：失败或 ok=false 时弹回弹窗 + toast——
   // 批准失败不能静默（用户以为批了实际没批）。只有决议真正被服务端
@@ -732,6 +737,7 @@ export default function App() {
               <InputBar
                 busy={busyMap[t.sessionId] ?? false}
                 disabled={picking}
+                active={activeTab === t.uid}
                 modalOpen={topOverlay !== null}
                 onSubmit={submit}
                 onCancel={cancel}

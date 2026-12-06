@@ -68,6 +68,7 @@ export default function Sidebar({ hosts, busy, username, onLogout, onDelete, onE
     const close = () => setMenu(null);
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        e.stopPropagation(); // 不冒泡到 window：全局「Esc 取消任务」监听不应被关菜单误触
         setMenu(null);
       }
     };
